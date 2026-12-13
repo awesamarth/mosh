@@ -32,12 +32,21 @@ describe("render", () => {
     const r = await render({ inputs: [A, B], output: out });
     expect(r.frames).toBe(96);
     expect(r.cuts).toHaveLength(1);
+    expect(r.cuts[0].resetFrame).toBeUndefined();
     expect(r.cuts[0]).toMatchObject({ frame: 48, melted: true, kind: "boundary" });
     expect(r.warnings).toEqual([]);
     const m = await frame(out, 54);
     const lastA = await frame(A, 47);
     const b6 = await frame(B, 6);
     expect(diff(m, lastA)).toBeLessThan(diff(m, b6));
+  }, 60_000);
+
+  test("reset follows surviving keyframes, not every scheduled cut", async () => {
+    const opts = { inputs: [A, B, A], output: join(dir, "reset.mp4"), melt: [1] };
+    const r = await render(opts);
+    expect(r.cuts[0].resetFrame).toBe(96);
+    const bloomed = await render({ ...opts, blooms: [{ at: 3.75, length: 10 }] });
+    expect(bloomed.cuts[0].resetFrame).toBeUndefined();
   }, 60_000);
 
   test("melt none: clean cut to clip B", async () => {
@@ -51,6 +60,7 @@ describe("render", () => {
     const out = join(dir, "heal.mp4");
     const r = await render({ inputs: [A, B], output: out, heal: 0.5 });
     expect(r.cuts[0].healFrame).toBe(60);
+    expect(r.cuts[0].resetFrame).toBe(60);
     const m = await frame(out, 62);
     expect(diff(m, await frame(B, 14))).toBeLessThan(5);
   }, 60_000);

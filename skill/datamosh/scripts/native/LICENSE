@@ -1,0 +1,12 @@
+The files in this folder (build.sh, controls.h, decode.c, hook.inc) are a patch
+to, and a small program built against, FFmpeg 7.1.2. hook.inc is inserted into
+FFmpeg's libavcodec/mpegvideo_dec.c at build time.
+
+They are licensed under the GNU Lesser General Public License, version 2.1 or
+(at your option) any later version, the same terms as FFmpeg's libavcodec:
+https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
+
+The rest of this project is MIT licensed (see LICENSE at the repository root).
+
+The generated mosh-decode binary is not distributed. If you redistribute a
+build, follow FFmpeg's licensing requirements: https://ffmpeg.org/legal.html

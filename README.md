@@ -11,23 +11,41 @@ Surfaces:
 - **Claude skill** (`skill/datamosh`)
 - Planned: web app (ffmpeg.wasm), DaVinci Resolve integration
 
-## Install the Claude skill
+## Install
 
-Needs `ffmpeg` and Node 18+ (or Bun).
+Everything needs `ffmpeg`/`ffprobe` on PATH (`brew install ffmpeg`, `sudo apt install ffmpeg`, `winget install ffmpeg`) and Node 18+ (or Bun).
+
+**CLI**
 
 ```bash
-# Claude Code: personal skill
-ln -s "$(pwd)/skill/datamosh" ~/.claude/skills/datamosh
+npm i -g @awesamarth/mosh      # or: bun add -g @awesamarth/mosh
+mosh help
+# or without installing:
+npx @awesamarth/mosh help
+```
+
+**Claude skill**
+
+```bash
+git clone https://github.com/awesamarth/mosh.git
+mkdir -p ~/.claude/skills
+cp -R mosh/skill/datamosh ~/.claude/skills/datamosh
 ```
 
 Then ask Claude something like "datamosh these two clips together and heal after 2 seconds."
 
-The skill folder is self-contained: `SKILL.md` plus the bundled CLI in `scripts/mosh.mjs`. You can copy it anywhere.
+Copy the entire skill folder. Basic rendering needs no compilation. For direct decoder controls on macOS or Linux, run `bun run build:native` in this repo or `sh scripts/native/build.sh` inside the skill (Node, C compiler, make, curl, tar/xz). Rebuild when changing platforms. The script verifies FFmpeg 7.1.2 by SHA-256 and builds a private helper, not a replacement system FFmpeg. For offline builds set `MOSH_ARCHIVE` to the absolute path of the matching release tar.xz.
+
+```bash
+node skill/datamosh/scripts/mosh.mjs render a.mp4 b.mp4 --motion 0:1,0.5:3,2:1 --persistence 80 --mask radial --decay 3 -o out.mp4
+```
+
+The [skill guide](skill/datamosh/SKILL.md) covers motion axes, reversal, masks, timing, JSON per-cut overrides, and storage requirements.
 
 ## CLI
 
 ```bash
-node skill/datamosh/scripts/mosh.mjs help      # or: bun src/cli.ts help
+mosh help      # from a clone: node skill/datamosh/scripts/mosh.mjs help, or bun src/cli.ts help
 ```
 
 | Command | What it does |
@@ -37,6 +55,10 @@ node skill/datamosh/scripts/mosh.mjs help      # or: bun src/cli.ts help
 | `mosh sheet <video> -o x.png` | Contact sheet with time and frame labels, for checking results |
 | `mosh onsets <audio>` | Strongest hits in a track, for timing melts to music |
 | `mosh info <video>` | Size, fps, duration, audio |
+
+## Motion-aware blooms
+
+`--bloom 14.8:6` now probes the requested P-frame and neighbouring packets by decoding short repeat sequences. Auto mode keeps the original if it moves; otherwise it borrows a source from up to four frames away in the same keyframe interval. The repeat window and audio stay in place. If no candidate moves, the CLI skips the bloom with a warning. `--bloom-mode exact` bypasses analysis and restores legacy behaviour. The CLI prints the actual source frame; in JSON compare `blooms[].source` with `from - 1`. Probes estimate visible motion before optional decoder controls, not final playback.
 
 ## How it works
 
@@ -50,7 +72,8 @@ node skill/datamosh/scripts/mosh.mjs help      # or: bun src/cli.ts help
    - Melted keyframes are replaced by a neighbouring P-frame.
    - Blooms overwrite the following slots with one repeated P-frame.
    - Frame count is unchanged, so audio stays in sync.
-4. ffmpeg decodes the broken stream, rebuilds timestamps, and exports.
+4. With controls, `src/node/controls.ts` sends the same stream plus indexed control data to the private decoder. It modifies forward vectors and inter residual coefficients at macroblock reconstruction; intra blocks remain intact. Without controls the standard FFmpeg decoder runs as before.
+5. System FFmpeg rebuilds timestamps and exports.
    - Block and fade heals composite a clean decode through a macroblock-grid mask during the heal window.
    - The raw `.avi` output is the untouched broken stream.
 
@@ -67,4 +90,4 @@ bun run build      # rebuilds skill/datamosh/scripts/mosh.mjs
 
 ## License
 
-MIT
+MIT for the project code, except `skill/datamosh/scripts/native/`, which is an FFmpeg patch and helper licensed LGPL-2.1-or-later (see its [LICENSE](skill/datamosh/scripts/native/LICENSE)). The locally built decoder links modified FFmpeg; the generated binary is not tracked or published. See the [build script and hook](skill/datamosh/scripts/native/) and [FFmpeg licensing](https://ffmpeg.org/legal.html) before redistributing binaries.

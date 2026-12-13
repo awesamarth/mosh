@@ -1,3 +1,4 @@
+import { loadControls } from "./node/controls";
 import { parseArgs } from "node:util";
 import { probe, decodeAudioMono } from "./node/ffmpeg";
 import { render, detectCuts, sheet, type BloomAt, type RenderOptions } from "./node/pipeline";
@@ -26,6 +27,15 @@ RENDER OPTIONS
                          fade: crossfade back   cut: hard snap (pure codec, same as the .avi output)
   --bloom <at:frames>    repeat one frame's motion for N frames, so pixels smear and swell. Repeatable.
                          at = seconds (12.5), or a cut: c2 (just after cut 2), c2+0.5 (0.5 s after cut 2)
+  --bloom-mode <mode>    auto (default): borrow nearby motion within the shot or skip a still bloom
+                         exact: repeat the chosen P-frame even if still (legacy behavior)
+  --motion <value>       vector multiplier (1), --motion-x / --motion-y multiply individual axes
+  --direction <mode>     forward or reverse
+  --persistence <0-100>  suppress inter-block corrections (0 = unchanged)
+  --decay <seconds>      linearly release persistence after each melt
+  --mask <name|image>    persistence weight: full, radial, edges, left, right, top, bottom, noise or image
+  --controls <json>      file with defaults and numbered cuts; see SKILL.md. Motion, axes and
+                         persistence accept curves like 0:1,0.5:3,2:1 (seconds after each cut).
   -q, --quality <1-31>   MPEG-4 quantiser (default 3). Higher = blockier, crunchier mosh.
   --fps <rate>           working frame rate (default: first clip's, e.g. 24, 30000/1001)
   --width / --height     working size (default: first clip's). Give one to keep aspect.
@@ -94,6 +104,15 @@ async function main() {
         heal: { type: "string" },
         "heal-style": { type: "string" },
         bloom: { type: "string", multiple: true },
+        "bloom-mode": { type: "string" },
+        motion: { type: "string" },
+        "motion-x": { type: "string" },
+        "motion-y": { type: "string" },
+        direction: { type: "string" },
+        persistence: { type: "string" },
+        decay: { type: "string" },
+        mask: { type: "string" },
+        controls: { type: "string" },
         quality: { type: "string", short: "q" },
         fps: { type: "string" },
         width: { type: "string" },
@@ -120,6 +139,12 @@ async function main() {
       opts.healStyle = v["heal-style"] as "blocks" | "fade" | "cut";
     }
     opts.blooms = (v.bloom ?? []).map(parseBloom);
+    const mode = v["bloom-mode"] ?? "auto";
+    opts.bloomMode = mode === "auto" || mode === "exact" ? mode : fail("--bloom-mode must be auto or exact");
+    opts.controls = await loadControls(v.controls, Object.fromEntries(Object.entries({
+      motion: v.motion, x: v["motion-x"], y: v["motion-y"], direction: v.direction,
+      persistence: v.persistence, decay: v.decay, mask: v.mask,
+    }).filter(([, value]) => value !== undefined)));
     opts.quality = num(v.quality, "--quality");
     if (v.fps) opts.fps = parseRate(v.fps) ?? fail(`bad --fps "${v.fps}"`);
     opts.width = num(v.width, "--width");
@@ -147,13 +172,19 @@ async function main() {
     for (const c of r.cuts)
       console.log(
         `  cut ${c.n}  ${fmt(c.time)}  f${c.frame}  ${c.kind.padEnd(8)}  ${c.melted ? "MELT" : "clean"}${
-          c.healFrame !== undefined ? `  heals at ${fmt(frameToTime(c.healFrame, parseRate(r.fps)!))}` : ""
+          c.healFrame !== undefined ? `  planned heal at ${fmt(frameToTime(c.healFrame, parseRate(r.fps)!))}` : ""
+        }${
+          !c.melted ? "" : c.resetFrame === undefined ? "  no later codec reset"
+            : `  codec reset f${c.resetFrame} (+${frameToTime(c.resetFrame - c.frame, parseRate(r.fps)!).toFixed(3)}s)`
         }`,
       );
-    for (const b of r.blooms) console.log(`  bloom ${fmt(b.time)}  f${b.from}–f${b.to}  (${b.seconds.toFixed(2)} s)`);
+    for (const b of r.blooms) {
+      const note = b.source === b.from - 1 ? "" : ` (instead of f${b.from - 1})`;
+      console.log(`  bloom ${fmt(b.time)}  f${b.from}–f${b.to}  (${b.seconds.toFixed(2)} s)  source f${b.source}${note}`);
+    }
     for (const w of r.warnings) console.log(`  ! ${w}`);
     if (opts.heal === undefined && r.cuts.filter((c) => c.melted).length > 1)
-      console.log("  tip: without --heal each melt lasts until the next clean keyframe. Try --heal 2");
+      console.log("  tip: for continuous melts, leave --heal off and avoid extra clean cuts. Motion can replace pixels before a codec reset.");
     if (r.workDir) console.log(`  work files: ${r.workDir}`);
     return;
   }

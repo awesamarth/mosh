@@ -93,6 +93,7 @@ describe("plan", () => {
 describe("encoding", () => {
   test("rates", () => {
     expect(parseRate("24000/1001")).toEqual({ num: 24000, den: 1001 });
+    for (const num of [24, 30, 60]) expect(snapRate({ num, den: 1 })).toEqual({ num, den: 1 });
     expect(parseRate("29.97")).toEqual({ num: 30000, den: 1001 });
     expect(snapRate({ num: 5994, den: 100 })).toEqual({ num: 60000, den: 1001 });
     expect(parseRate("abc")).toBeNull();

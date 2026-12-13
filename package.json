@@ -1,14 +1,50 @@
 {
-  "name": "mosh",
+  "name": "@awesamarth/mosh",
   "version": "0.1.0",
-  "description": "Real datamoshing: melt cuts and bloom motion by breaking the actual video compression. CLI + Claude skill.",
-  "type": "module",
+  "description": "Real datamoshing CLI and Claude skill: melt cuts and bloom motion by breaking the actual video compression (ffmpeg).",
+  "keywords": [
+    "datamosh",
+    "datamoshing",
+    "glitch",
+    "video",
+    "ffmpeg",
+    "mpeg4",
+    "claude",
+    "skill",
+    "cli"
+  ],
+  "author": "Samarth Saxena",
   "license": "MIT",
+  "homepage": "https://github.com/awesamarth/mosh#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/awesamarth/mosh.git"
+  },
+  "bugs": {
+    "url": "https://github.com/awesamarth/mosh/issues"
+  },
+  "type": "module",
   "bin": {
     "mosh": "skill/datamosh/scripts/mosh.mjs"
   },
+  "files": [
+    "skill/datamosh/SKILL.md",
+    "skill/datamosh/scripts/mosh.mjs",
+    "skill/datamosh/scripts/native/build.sh",
+    "skill/datamosh/scripts/native/controls.h",
+    "skill/datamosh/scripts/native/decode.c",
+    "skill/datamosh/scripts/native/hook.inc",
+    "skill/datamosh/scripts/native/LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "mosh": "bun src/cli.ts",
+    "build:native": "sh skill/datamosh/scripts/native/build.sh",
     "build": "bun build src/cli.ts --target node --outfile skill/datamosh/scripts/mosh.mjs --banner '#!/usr/bin/env node' && chmod +x skill/datamosh/scripts/mosh.mjs",
     "test": "bun test",
     "typecheck": "bunx tsc --noEmit"

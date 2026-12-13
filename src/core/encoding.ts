@@ -32,8 +32,16 @@ export function parseRate(s: string): Rational | null {
 /** Phone footage reports odd averages (29.98, 59.87…); snap to the standard rate when within 0.5%. */
 export function snapRate(r: Rational): Rational {
   const v = r.num / r.den;
-  for (const c of COMMON_RATES) if (Math.abs(c.num / c.den - v) / v < 0.005) return c;
-  return r;
+  let nearest = r;
+  let distance = v * 0.005;
+  for (const c of COMMON_RATES) {
+    const delta = Math.abs(c.num / c.den - v);
+    if (delta < distance) {
+      nearest = c;
+      distance = delta;
+    }
+  }
+  return nearest;
 }
 
 export const rateStr = (r: Rational) => (r.den === 1 ? `${r.num}` : `${r.num}/${r.den}`);

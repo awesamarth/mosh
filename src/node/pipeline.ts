@@ -20,6 +20,10 @@ import {
 } from "../core";
 import { ffmpeg, run, FFPROBE, probe, hasEncoder, type MediaInfo } from "./ffmpeg";
 
+import { measureBlooms } from "./bloom";
+import { controlledInput } from "./controls";
+import type { ControlPlan } from "../core/controls";
+
 export type Log = (msg: string) => void;
 const AUDIO_RATE = 48000;
 
@@ -48,6 +52,7 @@ export type BloomAt = number | { cut: number; offset?: number };
 
 export interface RenderOptions {
   inputs: string[];
+  controls?: ControlPlan;
   output: string;
   /** Where the cuts are. "auto" = scene detection, number[] = seconds (single input only), "none" = only clip boundaries. */
   cuts?: "auto" | "none" | number[];
@@ -58,6 +63,7 @@ export interface RenderOptions {
   /** How the picture comes back at the end of a heal: blocks (default), fade, or cut (hard keyframe). */
   healStyle?: HealStyle;
   blooms?: { at: BloomAt; length: number }[];
+  bloomMode?: "auto" | "exact";
   /** MPEG-4 quantiser 1-31. Lower = cleaner picture, bigger intermediate. */
   quality?: number;
   fps?: Rational;
@@ -86,6 +92,8 @@ export interface CutInfo {
   clip: number;
   melted: boolean;
   healFrame?: number;
+  /** Next surviving I-frame, not a prediction of visual recovery. */
+  resetFrame?: number;
 }
 
 export interface RenderResult {
@@ -107,7 +115,10 @@ const even = (n: number) => Math.max(2, Math.round(n / 2) * 2);
 export async function render(o: RenderOptions): Promise<RenderResult> {
   const log: Log = o.log ?? (() => {});
   if (!o.inputs.length) throw new Error("no input clips");
+  if (o.controls && extname(o.output).toLowerCase() === ".avi")
+    throw Error("Decoder controls require a decoded export (.mov or .mp4); raw AVI cannot carry them");
   const warnings: string[] = [];
+  if (o.controls && o.raw) warnings.push("--raw contains the broken bitstream before decoder controls");
   const quality = Math.min(31, Math.max(1, Math.round(o.quality ?? 3)));
   const fit = o.fit ?? "cover";
   const threshold = o.threshold ?? 10;
@@ -234,8 +245,24 @@ export async function render(o: RenderOptions): Promise<RenderResult> {
     }
 
     // 7. Break it.
-    const plan = buildSequence(types, { melt: cuts.filter((c) => c.melted).map((c) => c.frame), bloom: bloomOps });
+    let motion: Map<number, number> | undefined;
+    if (bloomOps.length && o.bloomMode !== "exact") {
+      log("checking bloom frames for motion");
+      motion = await measureBlooms(work, stream, fps, bloomOps);
+    }
+    const plan = buildSequence(types, { melt: cuts.filter((c) => c.melted).map((c) => c.frame), bloom: bloomOps, motion });
     warnings.push(...plan.warnings);
+    // A bloom can overwrite even a planned clean keyframe.
+    let nextI: number | undefined;
+    let cursor = total;
+    for (const cut of [...cuts].reverse()) {
+      if (!cut.melted) continue;
+      while (cursor > cut.frame + 1) {
+        cursor--;
+        if (types[plan.sequence[cursor]] === "I") nextI = cursor;
+      }
+      cut.resetFrame = nextI;
+    }
     const moshed = join(work, "moshed.m4v");
     await writeFile(moshed, serializeM4V(stream, plan.sequence));
     log(`moshed: ${plan.melted.length} melt(s), ${plan.blooms.length} bloom(s), ${total} frames`);
@@ -263,7 +290,11 @@ export async function render(o: RenderOptions): Promise<RenderResult> {
     }
     const audioIn = audioPath ? ["-f", "s16le", "-ar", String(AUDIO_RATE), "-ac", "2", "-i", audioPath] : [];
     const audioMap = audioPath ? ["-map", "1:a:0"] : [];
-    const videoIn = ["-f", "m4v", "-framerate", rateStr(fps), "-i", moshed];
+    const bitstream = ["-f", "m4v", "-framerate", rateStr(fps), "-i", moshed];
+    if (o.controls) log("applying MPEG-4 vector and residual controls");
+    const videoIn = o.controls
+      ? await controlledInput(o.controls, stream, plan.sequence, cuts, W, H, fps, work, moshed)
+      : bitstream;
 
     // Gradual heals composite the moshed stream over a clean decode of the same frames.
     const healStyle = o.healStyle ?? "blocks";
@@ -306,7 +337,7 @@ export async function render(o: RenderOptions): Promise<RenderResult> {
         await ffmpeg([...videoIn, ...audioIn, "-map", "0:v:0", ...audioMap, ...decodeTs, ...codecArgs, o.output]);
       }
     }
-    if (o.raw) await ffmpeg([...videoIn, ...audioIn, "-map", "0:v:0", ...audioMap, ...copyTs, "-c:a", "pcm_s16le", o.raw]);
+    if (o.raw) await ffmpeg([...bitstream, ...audioIn, "-map", "0:v:0", ...audioMap, ...copyTs, "-c:a", "pcm_s16le", o.raw]);
     const got = await countFrames(o.output);
     if (got !== undefined && got !== total) warnings.push(`output has ${got} frames, expected ${total}`);
 

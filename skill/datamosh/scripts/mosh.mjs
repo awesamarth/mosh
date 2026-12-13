@@ -1,177 +1,9 @@
 #!/usr/bin/env node
 
-// src/cli.ts
-import { parseArgs } from "node:util";
-
-// src/node/ffmpeg.ts
-import { spawn } from "node:child_process";
-
-// src/core/encoding.ts
-var COMMON_RATES = [
-  { num: 24000, den: 1001 },
-  { num: 24, den: 1 },
-  { num: 25, den: 1 },
-  { num: 30000, den: 1001 },
-  { num: 30, den: 1 },
-  { num: 48, den: 1 },
-  { num: 50, den: 1 },
-  { num: 60000, den: 1001 },
-  { num: 60, den: 1 }
-];
-function parseRate(s) {
-  const m = /^\s*(\d+(?:\.\d+)?)\s*(?:\/\s*(\d+(?:\.\d+)?))?\s*$/.exec(s);
-  if (!m)
-    return null;
-  const num = Number(m[1]);
-  const den = m[2] ? Number(m[2]) : 1;
-  if (!num || !den)
-    return null;
-  if (Number.isInteger(num) && Number.isInteger(den))
-    return { num, den };
-  const v = num / den;
-  return snapRate({ num: Math.round(v * 1000), den: 1000 });
-}
-function snapRate(r) {
-  const v = r.num / r.den;
-  for (const c of COMMON_RATES)
-    if (Math.abs(c.num / c.den - v) / v < 0.005)
-      return c;
-  return r;
-}
-var rateStr = (r) => r.den === 1 ? `${r.num}` : `${r.num}/${r.den}`;
-var timeToFrame = (t, r) => Math.round(t * r.num / r.den);
-var frameToTime = (f, r) => f * r.den / r.num;
-function normalizeFilter(w, h, fps, fit) {
-  const scale = fit === "cover" ? `scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h}` : fit === "contain" ? `scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=black` : `scale=${w}:${h}`;
-  return `setpts=PTS-STARTPTS,fps=${rateStr(fps)},${scale},setsar=1,format=yuv420p`;
-}
-function healMaskFilter(windows, w, h, fps, duration, style, seed = 0) {
-  const bw = Math.ceil(w / 16);
-  const bh = Math.ceil(h / 16);
-  const p = windows.map(({ start, end }) => `between(T,${start.toFixed(6)},${end.toFixed(6)})*(T-${start.toFixed(6)})/${(end - start).toFixed(6)}`).join("+");
-  const eased = `(${p || "0"})`;
-  const smooth = `(${eased}*${eased}*(3-2*${eased}))`;
-  const rnd = `mod(abs(sin(X*12.9898+Y*78.233+${seed}))*43758.5453,1)`;
-  const expr = style === "blocks" ? `if(lt(${rnd},${smooth}),255,0)` : `255*${smooth}`;
-  return [
-    `color=c=black:s=${bw}x${bh}:r=${rateStr(fps)}:d=${duration.toFixed(6)}`,
-    "format=yuv444p",
-    `geq=lum='${expr}':cb='${expr}':cr='${expr}'`,
-    `scale=${bw * 16}:${bh * 16}:flags=neighbor`,
-    `crop=${w}:${h}:0:0`,
-    "format=yuv420p"
-  ].join(",");
-}
-function moshEncodeArgs(quality, keyframes, fps) {
-  const args = [
-    "-c:v",
-    "mpeg4",
-    "-q:v",
-    String(quality),
-    "-g",
-    "1000000",
-    "-bf",
-    "0",
-    "-sc_threshold",
-    "2147483647",
-    "-strict",
-    "experimental",
-    "-mbd",
-    "rd",
-    "-flags",
-    "+mv4"
-  ];
-  const times = [...new Set(keyframes)].filter((f) => f > 0).sort((a, b) => a - b).map((f) => Math.max(0, frameToTime(f - 0.5, fps)).toFixed(6));
-  if (times.length)
-    args.push("-force_key_frames", times.join(","));
-  return args;
-}
-
-// src/node/ffmpeg.ts
-var FFMPEG = process.env.MOSH_FFMPEG || "ffmpeg";
-var FFPROBE = process.env.MOSH_FFPROBE || "ffprobe";
-function run(bin, args, opts = {}) {
-  return new Promise((resolve, reject) => {
-    let child;
-    try {
-      child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
-    } catch (e) {
-      return reject(e);
-    }
-    const out = [];
-    const err = [];
-    child.stdout.on("data", (d) => out.push(d));
-    child.stderr.on("data", (d) => err.push(d));
-    child.on("error", (e) => reject(e.code === "ENOENT" ? new Error(`${bin} not found. Install ffmpeg (brew install ffmpeg / apt install ffmpeg) or set MOSH_FFMPEG.`) : e));
-    child.on("close", (code) => {
-      const res = { code: code ?? -1, stdout: Buffer.concat(out), stderr: Buffer.concat(err).toString("utf8") };
-      if (res.code !== 0 && !opts.allowFail) {
-        const tail = res.stderr.trim().split(`
-`).slice(-8).join(`
-`);
-        reject(new Error(`${bin} failed (exit ${res.code})
-  ${bin} ${args.map(q).join(" ")}
-${tail}`));
-      } else
-        resolve(res);
-    });
-  });
-}
-var q = (s) => /^[\w./:=,+-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`;
-var ffmpeg = (args, opts) => run(FFMPEG, ["-hide_banner", "-nostdin", "-y", ...args], opts);
-async function probe(path) {
-  const { stdout } = await run(FFPROBE, ["-v", "error", "-print_format", "json", "-show_streams", "-show_format", path]);
-  const j = JSON.parse(stdout.toString("utf8"));
-  const streams = j.streams ?? [];
-  const v = streams.find((s) => s.codec_type === "video" && !s.disposition?.attached_pic);
-  const a = streams.find((s) => s.codec_type === "audio");
-  let rotation = 0;
-  if (v) {
-    const sd = (v.side_data_list ?? []).find((d) => d.rotation !== undefined);
-    rotation = Number(sd?.rotation ?? v.tags?.rotate ?? 0);
-    rotation = (Math.round(rotation / 90) * 90 % 360 + 360) % 360;
-  }
-  const w = Number(v?.width ?? 0);
-  const h = Number(v?.height ?? 0);
-  const swap = rotation === 90 || rotation === 270;
-  let fps = parseRate(v?.avg_frame_rate ?? "") ?? parseRate(v?.r_frame_rate ?? "") ?? { num: 30, den: 1 };
-  fps = snapRate(fps);
-  const duration = Number(j.format?.duration ?? v?.duration ?? a?.duration ?? 0);
-  return {
-    path,
-    width: w,
-    height: h,
-    displayWidth: swap ? h : w,
-    displayHeight: swap ? w : h,
-    rotation,
-    fps,
-    duration,
-    hasVideo: !!v,
-    hasAudio: !!a,
-    videoCodec: v?.codec_name,
-    audioCodec: a?.codec_name
-  };
-}
-var encoderCache = null;
-async function hasEncoder(name) {
-  if (!encoderCache) {
-    const { stdout } = await run(FFMPEG, ["-hide_banner", "-encoders"]);
-    encoderCache = new Set(stdout.toString().split(`
-`).map((l) => l.trim().split(/\s+/)[1]).filter(Boolean));
-  }
-  return encoderCache.has(name);
-}
-async function decodeAudioMono(path, sampleRate = 22050) {
-  const { stdout } = await ffmpeg(["-i", path, "-map", "0:a:0", "-ac", "1", "-ar", String(sampleRate), "-f", "f32le", "-"]);
-  const copy = new Uint8Array(stdout.byteLength);
-  copy.set(stdout);
-  return new Float32Array(copy.buffer, 0, Math.floor(copy.byteLength / 4));
-}
-
-// src/node/pipeline.ts
-import { mkdtemp, readFile, rm, writeFile, mkdir, stat } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, extname, dirname, resolve } from "node:path";
+// src/node/controls.ts
+import { access, open, readFile, stat } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // src/core/m4v.ts
 var VOP_TYPES = ["I", "P", "B", "S"];
@@ -255,6 +87,22 @@ function concatStreams(streams) {
   return { stream: { frames, trailer: streams.at(-1)?.trailer ?? new Uint8Array }, offsets };
 }
 // src/core/plan.ts
+var BLOOM_RADIUS = 4;
+function movingSource(types, at, scores) {
+  const candidates = [at];
+  for (const step of [1, -1]) {
+    for (let d = 1;d <= BLOOM_RADIUS; d++) {
+      const f = at + d * step;
+      if (types[f] !== "P" && types[f] !== "S")
+        break;
+      candidates.push(f);
+    }
+  }
+  const score = (f) => scores.get(f) ?? 0;
+  const peak = Math.max(...candidates.map(score));
+  const floor = Math.max(0.06, Math.min(0.25, peak * 0.03));
+  return candidates.filter((f) => score(f) >= floor).sort((a, b) => Math.abs(a - at) - Math.abs(b - at) || score(b) - score(a) || b - a)[0];
+}
 function buildSequence(types, plan) {
   const n = types.length;
   const seq = Array.from({ length: n }, (_, i) => i);
@@ -292,23 +140,25 @@ function buildSequence(types, plan) {
   for (const b of [...plan.bloom].sort((a, b2) => a.frame - b2.frame)) {
     if (b.length <= 0)
       continue;
-    let src = b.frame;
-    if (src < 1)
-      src = 1;
+    const at = Math.max(0, b.frame);
+    const src = plan.motion ? types[at] === "I" ? at + 1 : at : findP(Math.max(1, at), 1);
     if (types[src] !== "P" && types[src] !== "S") {
-      const p = findP(src, 1);
-      if (p < 0) {
-        warnings.push(`bloom: no P-frame at or after ${b.frame}, skipped`);
-        continue;
-      }
-      src = p;
+      warnings.push(`bloom: no eligible P-frame at f${at}, skipped`);
+      continue;
     }
-    const srcSeq = seq[src];
     const to = Math.min(n - 1, src + b.length);
+    if (to <= src) {
+      warnings.push(`bloom f${src}: no following frames to fill, skipped`);
+      continue;
+    }
+    const srcSeq = plan.motion ? movingSource(types, src, plan.motion) : seq[src];
+    if (srcSeq === undefined) {
+      warnings.push(`bloom f${src}: no meaningful motion within ±${BLOOM_RADIUS} frames in this shot; skipped (use --bloom-mode exact to force)`);
+      continue;
+    }
     for (let s = src + 1;s <= to; s++)
       seq[s] = srcSeq;
-    if (to > src)
-      blooms.push({ source: srcSeq, from: src + 1, to });
+    blooms.push({ source: srcSeq, from: src + 1, to });
   }
   return { sequence: seq, melted, blooms, warnings };
 }
@@ -407,6 +257,433 @@ function detectOnsets(samples, sampleRate, opts = {}) {
     kept = kept.slice(0, opts.top);
   return kept.map((p) => ({ time: (p.i * hop + size / 2) / sampleRate, strength: p.v / max })).sort((a, b) => a.time - b.time);
 }
+// src/core/encoding.ts
+var COMMON_RATES = [
+  { num: 24000, den: 1001 },
+  { num: 24, den: 1 },
+  { num: 25, den: 1 },
+  { num: 30000, den: 1001 },
+  { num: 30, den: 1 },
+  { num: 48, den: 1 },
+  { num: 50, den: 1 },
+  { num: 60000, den: 1001 },
+  { num: 60, den: 1 }
+];
+function parseRate(s) {
+  const m = /^\s*(\d+(?:\.\d+)?)\s*(?:\/\s*(\d+(?:\.\d+)?))?\s*$/.exec(s);
+  if (!m)
+    return null;
+  const num = Number(m[1]);
+  const den = m[2] ? Number(m[2]) : 1;
+  if (!num || !den)
+    return null;
+  if (Number.isInteger(num) && Number.isInteger(den))
+    return { num, den };
+  const v = num / den;
+  return snapRate({ num: Math.round(v * 1000), den: 1000 });
+}
+function snapRate(r) {
+  const v = r.num / r.den;
+  let nearest = r;
+  let distance = v * 0.005;
+  for (const c of COMMON_RATES) {
+    const delta = Math.abs(c.num / c.den - v);
+    if (delta < distance) {
+      nearest = c;
+      distance = delta;
+    }
+  }
+  return nearest;
+}
+var rateStr = (r) => r.den === 1 ? `${r.num}` : `${r.num}/${r.den}`;
+var timeToFrame = (t, r) => Math.round(t * r.num / r.den);
+var frameToTime = (f, r) => f * r.den / r.num;
+function normalizeFilter(w, h, fps, fit) {
+  const scale = fit === "cover" ? `scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h}` : fit === "contain" ? `scale=${w}:${h}:force_original_aspect_ratio=decrease,pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=black` : `scale=${w}:${h}`;
+  return `setpts=PTS-STARTPTS,fps=${rateStr(fps)},${scale},setsar=1,format=yuv420p`;
+}
+function healMaskFilter(windows, w, h, fps, duration, style, seed = 0) {
+  const bw = Math.ceil(w / 16);
+  const bh = Math.ceil(h / 16);
+  const p = windows.map(({ start, end }) => `between(T,${start.toFixed(6)},${end.toFixed(6)})*(T-${start.toFixed(6)})/${(end - start).toFixed(6)}`).join("+");
+  const eased = `(${p || "0"})`;
+  const smooth = `(${eased}*${eased}*(3-2*${eased}))`;
+  const rnd = `mod(abs(sin(X*12.9898+Y*78.233+${seed}))*43758.5453,1)`;
+  const expr = style === "blocks" ? `if(lt(${rnd},${smooth}),255,0)` : `255*${smooth}`;
+  return [
+    `color=c=black:s=${bw}x${bh}:r=${rateStr(fps)}:d=${duration.toFixed(6)}`,
+    "format=yuv444p",
+    `geq=lum='${expr}':cb='${expr}':cr='${expr}'`,
+    `scale=${bw * 16}:${bh * 16}:flags=neighbor`,
+    `crop=${w}:${h}:0:0`,
+    "format=yuv420p"
+  ].join(",");
+}
+function moshEncodeArgs(quality, keyframes, fps) {
+  const args = [
+    "-c:v",
+    "mpeg4",
+    "-q:v",
+    String(quality),
+    "-g",
+    "1000000",
+    "-bf",
+    "0",
+    "-sc_threshold",
+    "2147483647",
+    "-strict",
+    "experimental",
+    "-mbd",
+    "rd",
+    "-flags",
+    "+mv4"
+  ];
+  const times = [...new Set(keyframes)].filter((f) => f > 0).sort((a, b) => a - b).map((f) => Math.max(0, frameToTime(f - 0.5, fps)).toFixed(6));
+  if (times.length)
+    args.push("-force_key_frames", times.join(","));
+  return args;
+}
+// src/core/controls.ts
+function numeric(value, name, min, max) {
+  if (typeof value !== "number" && (typeof value !== "string" || !value.trim()))
+    throw Error(`invalid ${name}`);
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < min || n > max)
+    throw Error(`${name} must be in [${min}, ${max}]`);
+  return n;
+}
+function curve(value, name, min, max) {
+  if (typeof value !== "string" || !value.includes(":")) {
+    const fixed = numeric(value, name, min, max);
+    return (_t) => fixed;
+  }
+  let last = -1;
+  const points = value.split(",").map((pair) => {
+    const parts = pair.split(":");
+    if (parts.length !== 2)
+      throw Error(`${name}: use seconds:value,...`);
+    const t = numeric(parts[0], `${name} time`, 0, Number.MAX_SAFE_INTEGER);
+    if (t <= last)
+      throw Error(`${name}: keyframe times must increase`);
+    last = t;
+    return { t, v: numeric(parts[1], name, min, max) };
+  });
+  return (t) => {
+    if (t <= points[0].t)
+      return points[0].v;
+    for (let i = 1;i < points.length; i++) {
+      const a = points[i - 1], b = points[i];
+      if (t <= b.t)
+        return a.v + (b.v - a.v) * (t - a.t) / (b.t - a.t);
+    }
+    return points[points.length - 1].v;
+  };
+}
+function compileControls(c) {
+  for (const key of Object.keys(c))
+    if (!["motion", "x", "y", "persistence", "mask", "decay", "direction"].includes(key))
+      throw Error(`unknown control: ${key}`);
+  for (const [key, value] of Object.entries(c))
+    if (value == null)
+      throw Error(`invalid ${key}`);
+  if (c.direction !== undefined && c.direction !== "reverse" && c.direction !== "forward")
+    throw Error("direction must be forward or reverse");
+  if (c.mask !== undefined && (typeof c.mask !== "string" || !c.mask.trim()))
+    throw Error("mask must be a name or image path");
+  const sign = c.direction === "reverse" ? -1 : 1;
+  const motion = curve(c.motion ?? 1, "motion", -16, 16);
+  const x = curve(c.x ?? 1, "x", -16, 16), y = curve(c.y ?? 1, "y", -16, 16);
+  const persistence = curve(c.persistence ?? 0, "persistence", 0, 100);
+  const decay = numeric(c.decay ?? 0, "decay", 0, Number.MAX_SAFE_INTEGER);
+  if ((decay || c.mask && c.mask !== "full") && c.persistence === undefined)
+    throw Error("mask and decay need persistence (0-100)");
+  return (t) => {
+    const m = sign * motion(t);
+    return { x: m * x(t), y: m * y(t), strength: persistence(t) / 100 * (decay ? Math.max(0, 1 - t / decay) : 1) };
+  };
+}
+var builtins = ["full", "radial", "edges", "left", "right", "top", "bottom", "noise"];
+function makeMask(name, cols, rows) {
+  const grid = new Uint8Array(cols * rows);
+  let seed = 31337;
+  for (let i = 0;i < grid.length; i++) {
+    const x = cols === 1 ? 0.5 : i % cols / (cols - 1);
+    const y = rows === 1 ? 0.5 : Math.floor(i / cols) / (rows - 1);
+    const r = Math.min(1, 2 * Math.hypot(x - 0.5, y - 0.5));
+    seed = Math.imul(seed, 1664525) + 1013904223 >>> 0;
+    const value = { full: 1, radial: 1 - r, edges: r, left: 1 - x, right: x, top: 1 - y, bottom: y, noise: seed / 2 ** 32 }[name];
+    if (value === undefined)
+      throw Error(`unknown mask ${name}`);
+    grid[i] = Math.round(255 * value);
+  }
+  return grid;
+}
+
+// src/node/ffmpeg.ts
+import { spawn } from "node:child_process";
+var FFMPEG = process.env.MOSH_FFMPEG || "ffmpeg";
+var FFPROBE = process.env.MOSH_FFPROBE || "ffprobe";
+function run(bin, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
+    } catch (e) {
+      return reject(e);
+    }
+    const out = [];
+    const err = [];
+    child.stdout.on("data", (d) => out.push(d));
+    child.stderr.on("data", (d) => err.push(d));
+    child.on("error", (e) => reject(e.code === "ENOENT" ? new Error(`${bin} not found. Install ffmpeg (brew install ffmpeg / apt install ffmpeg) or set MOSH_FFMPEG.`) : e));
+    child.on("close", (code) => {
+      const res = { code: code ?? -1, stdout: Buffer.concat(out), stderr: Buffer.concat(err).toString("utf8") };
+      if (res.code !== 0 && !opts.allowFail) {
+        const tail = res.stderr.trim().split(`
+`).slice(-8).join(`
+`);
+        reject(new Error(`${bin} failed (exit ${res.code})
+  ${bin} ${args.map(q).join(" ")}
+${tail}`));
+      } else
+        resolve(res);
+    });
+  });
+}
+var q = (s) => /^[\w./:=,+-]+$/.test(s) ? s : `'${s.replace(/'/g, "'\\''")}'`;
+var ffmpeg = (args, opts) => run(FFMPEG, ["-hide_banner", "-nostdin", "-y", ...args], opts);
+async function probe(path) {
+  const { stdout } = await run(FFPROBE, ["-v", "error", "-print_format", "json", "-show_streams", "-show_format", path]);
+  const j = JSON.parse(stdout.toString("utf8"));
+  const streams = j.streams ?? [];
+  const v = streams.find((s) => s.codec_type === "video" && !s.disposition?.attached_pic);
+  const a = streams.find((s) => s.codec_type === "audio");
+  let rotation = 0;
+  if (v) {
+    const sd = (v.side_data_list ?? []).find((d) => d.rotation !== undefined);
+    rotation = Number(sd?.rotation ?? v.tags?.rotate ?? 0);
+    rotation = (Math.round(rotation / 90) * 90 % 360 + 360) % 360;
+  }
+  const w = Number(v?.width ?? 0);
+  const h = Number(v?.height ?? 0);
+  const swap = rotation === 90 || rotation === 270;
+  let fps = parseRate(v?.avg_frame_rate ?? "") ?? parseRate(v?.r_frame_rate ?? "") ?? { num: 30, den: 1 };
+  fps = snapRate(fps);
+  const duration = Number(j.format?.duration ?? v?.duration ?? a?.duration ?? 0);
+  return {
+    path,
+    width: w,
+    height: h,
+    displayWidth: swap ? h : w,
+    displayHeight: swap ? w : h,
+    rotation,
+    fps,
+    duration,
+    hasVideo: !!v,
+    hasAudio: !!a,
+    videoCodec: v?.codec_name,
+    audioCodec: a?.codec_name
+  };
+}
+var encoderCache = null;
+async function hasEncoder(name) {
+  if (!encoderCache) {
+    const { stdout } = await run(FFMPEG, ["-hide_banner", "-encoders"]);
+    encoderCache = new Set(stdout.toString().split(`
+`).map((l) => l.trim().split(/\s+/)[1]).filter(Boolean));
+  }
+  return encoderCache.has(name);
+}
+async function decodeAudioMono(path, sampleRate = 22050) {
+  const { stdout } = await ffmpeg(["-i", path, "-map", "0:a:0", "-ac", "1", "-ar", String(sampleRate), "-f", "f32le", "-"]);
+  const copy = new Uint8Array(stdout.byteLength);
+  copy.set(stdout);
+  return new Float32Array(copy.buffer, 0, Math.floor(copy.byteLength / 4));
+}
+
+// src/node/controls.ts
+function object(value, label) {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw Error(`${label} must be an object`);
+}
+async function loadControls(path, overrides) {
+  if (!path && !Object.keys(overrides).length)
+    return;
+  const plan2 = path ? JSON.parse(await readFile(path, "utf8")) : {};
+  object(plan2, "controls");
+  for (const k of Object.keys(plan2))
+    if (k !== "defaults" && k !== "cuts")
+      throw Error(`unknown controls field: ${k}`);
+  if (plan2.cuts !== undefined)
+    object(plan2.cuts, "cuts");
+  if (plan2.defaults !== undefined)
+    object(plan2.defaults, "defaults");
+  for (const c of [plan2.defaults ?? {}, ...Object.values(plan2.cuts ?? {})]) {
+    object(c, "transition");
+    if (path && typeof c.mask === "string" && !builtins.includes(c.mask))
+      c.mask = resolve(dirname(path), c.mask);
+  }
+  plan2.defaults = { ...plan2.defaults, ...overrides };
+  return plan2;
+}
+var here = dirname(fileURLToPath(import.meta.url));
+var nativeDir = import.meta.url.endsWith(".ts") ? resolve(here, "../../skill/datamosh/scripts/native") : join(here, "native");
+async function mask(name, cols, rows) {
+  if (builtins.includes(name))
+    return makeMask(name, cols, rows);
+  await access(name);
+  const { stdout } = await ffmpeg(["-i", resolve(name), "-frames:v", "1", "-vf", `scale=${cols}:${rows}:flags=area,format=gray`, "-f", "rawvideo", "-"]);
+  if (stdout.length !== cols * rows)
+    throw Error(`failed to read mask ${name}`);
+  return stdout;
+}
+async function controlledInput(plan2, stream, sequence, cuts, width, height, fps, work, moshed) {
+  const bin = join(nativeDir, "mosh-decode");
+  const cols = Math.ceil(width / 16), rows = Math.ceil(height / 16);
+  const starts = cuts.length ? cuts.filter((c) => c.melted) : [{ frame: 0, n: 0 }];
+  for (const id of Object.keys(plan2.cuts ?? {})) {
+    if (!starts.some((c) => c.n > 0 && String(c.n) === id))
+      throw Error(`control cut ${id} is not a melted cut`);
+  }
+  if (!starts.length)
+    throw Error("motion controls need a melted cut or a single uncut shot");
+  const gridCache = new Map;
+  const events = new Map;
+  for (const start of starts) {
+    const c = { ...plan2.defaults, ...plan2.cuts?.[start.n] };
+    const sample = compileControls(c);
+    const name = c.mask ?? "full";
+    if (!gridCache.has(name))
+      gridCache.set(name, await mask(name, cols, rows));
+    events.set(start.frame, { sample, grid: gridCache.get(name) });
+  }
+  try {
+    await access(bin);
+  } catch {
+    throw Error(`Native controls need one-time setup: sh "${join(nativeDir, "build.sh")}"`);
+  }
+  const sidecar = join(work, "controls.bin"), raw = join(work, "controlled.yuv");
+  const out = await open(sidecar, "w");
+  try {
+    const header = Buffer.alloc(16);
+    header.write("MSH1");
+    [width, height, sequence.length].forEach((n, i) => header.writeUInt32LE(n, 4 + i * 4));
+    await out.writeFile(header);
+    const packet = Buffer.alloc(12 + cols * rows);
+    let start = -1;
+    for (let i = 0;i < sequence.length; i++) {
+      const src = sequence[i], frame = stream.frames[src];
+      if (frame.type === "I")
+        start = -1;
+      if (events.has(i))
+        start = i;
+      const event = events.get(start);
+      const v = event?.sample(frameToTime(i - start, fps));
+      packet.writeUInt32LE(frame.vop.length + (src === i ? frame.prefix.length : 0), 0);
+      packet.writeFloatLE(v?.x ?? 1, 4);
+      packet.writeFloatLE(v?.y ?? 1, 8);
+      if (!event || !v?.strength)
+        packet.fill(0, 12);
+      else
+        for (let j = 0;j < event.grid.length; j++)
+          packet[j + 12] = Math.round(event.grid[j] * v.strength);
+      await out.writeFile(packet);
+    }
+  } finally {
+    await out.close();
+  }
+  await run(bin, [moshed, sidecar, raw]);
+  if ((await stat(raw)).size !== width * height * 1.5 * sequence.length)
+    throw Error("controlled decode length mismatch");
+  return ["-f", "rawvideo", "-pix_fmt", "yuv420p", "-video_size", `${width}x${height}`, "-framerate", rateStr(fps), "-i", raw];
+}
+
+// src/cli.ts
+import { parseArgs } from "node:util";
+
+// src/node/pipeline.ts
+import { mkdtemp, readFile as readFile2, rm, writeFile, mkdir, stat as stat2 } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join as join3, extname, dirname as dirname2, resolve as resolve2 } from "node:path";
+
+// src/node/bloom.ts
+import { open as open2, unlink } from "node:fs/promises";
+import { join as join2 } from "node:path";
+var PIXELS = 160 * 90;
+function motionScore(prev, curr) {
+  let shift = 0;
+  for (let i = 0;i < curr.length; i++)
+    shift += curr[i] - prev[i];
+  shift /= curr.length;
+  let energy = 0;
+  for (let i = 0;i < curr.length; i++) {
+    energy += Math.min(24, Math.max(0, Math.abs(curr[i] - prev[i] - shift) - 2));
+  }
+  return energy / curr.length;
+}
+async function measureBlooms(work, stream, fps, ops) {
+  const { frames } = stream;
+  const targets = new Set;
+  for (const { frame, length } of ops) {
+    if (length <= 0)
+      continue;
+    const at = Math.max(0, frame);
+    const center = frames[at]?.type === "I" ? at + 1 : at;
+    for (let i = Math.max(1, center - BLOOM_RADIUS);i <= Math.min(frames.length - 1, center + BLOOM_RADIUS); i++) {
+      if (frames[i].type === "P" || frames[i].type === "S")
+        targets.add(i);
+    }
+  }
+  const scores = new Map;
+  const indices = [...targets].sort((a, b) => a - b);
+  const path = join2(work, "bloom-probe.m4v");
+  let cursor = 0, anchor = frames[0];
+  for (let start = 0;start < indices.length; start += 32) {
+    const batch = indices.slice(start, start + 32);
+    const file = await open2(path, "w");
+    try {
+      for (const index of batch) {
+        while (cursor < index) {
+          if (frames[cursor].type === "I")
+            anchor = frames[cursor];
+          cursor++;
+        }
+        const packet = frames[index].vop;
+        await file.writeFile(anchor.prefix.length ? anchor.prefix : frames[0].prefix);
+        await file.writeFile(anchor.vop);
+        for (let i = 0;i < 3; i++)
+          await file.writeFile(packet);
+      }
+    } finally {
+      await file.close();
+    }
+    const { stdout } = await ffmpeg([
+      "-f",
+      "m4v",
+      "-framerate",
+      rateStr(fps),
+      "-i",
+      path,
+      "-vf",
+      `setpts=N*${fps.den}/(${fps.num}*TB),scale=160:90:flags=area,format=gray`,
+      "-fps_mode",
+      "passthrough",
+      "-f",
+      "rawvideo",
+      "-"
+    ]);
+    await unlink(path);
+    if (stdout.length !== batch.length * 4 * PIXELS)
+      throw Error("bloom probe: unexpected frame count");
+    const tile = (n) => stdout.subarray(n * PIXELS, (n + 1) * PIXELS);
+    batch.forEach((index, j) => {
+      const p = j * 4 + 1;
+      scores.set(index, Math.min(motionScore(tile(p), tile(p + 1)), motionScore(tile(p + 1), tile(p + 2))));
+    });
+  }
+  return scores;
+}
+
 // src/node/pipeline.ts
 var AUDIO_RATE = 48000;
 async function detectCuts(path, fps, threshold = 10) {
@@ -440,7 +717,11 @@ async function render(o) {
   const log = o.log ?? (() => {});
   if (!o.inputs.length)
     throw new Error("no input clips");
+  if (o.controls && extname(o.output).toLowerCase() === ".avi")
+    throw Error("Decoder controls require a decoded export (.mov or .mp4); raw AVI cannot carry them");
   const warnings = [];
+  if (o.controls && o.raw)
+    warnings.push("--raw contains the broken bitstream before decoder controls");
   const quality = Math.min(31, Math.max(1, Math.round(o.quality ?? 3)));
   const fit = o.fit ?? "cover";
   const threshold = o.threshold ?? 10;
@@ -468,7 +749,7 @@ async function render(o) {
   W = even(W);
   H = even(H);
   const norm = normalizeFilter(W, H, fps, fit);
-  const work = o.workDir ? resolve(o.workDir) : await mkdtemp(join(tmpdir(), "mosh-"));
+  const work = o.workDir ? resolve2(o.workDir) : await mkdtemp(join3(tmpdir(), "mosh-"));
   await mkdir(work, { recursive: true });
   try {
     const local = infos.map(() => []);
@@ -510,10 +791,10 @@ async function render(o) {
     const streams = [];
     for (let i = 0;i < infos.length; i++) {
       const keys = order.flatMap((c, idx) => c.clip === i ? [c.local, healLocal[idx] ?? 0] : []).filter((f) => f > 0);
-      const seg = join(work, `seg${i}.m4v`);
+      const seg = join3(work, `seg${i}.m4v`);
       log(`encoding clip ${i + 1}/${infos.length}: ${infos[i].path}`);
       await ffmpeg(["-i", infos[i].path, "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", norm, ...moshEncodeArgs(quality, keys, fps), "-f", "m4v", seg]);
-      streams.push(parseM4V(new Uint8Array(await readFile(seg))));
+      streams.push(parseM4V(new Uint8Array(await readFile2(seg))));
     }
     const { stream, offsets } = concatStreams(streams);
     const types = stream.frames.map((f) => f.type);
@@ -563,9 +844,26 @@ async function render(o) {
       }
       bloomOps.push({ frame, length: b.length });
     }
-    const plan2 = buildSequence(types, { melt: cuts.filter((c) => c.melted).map((c) => c.frame), bloom: bloomOps });
+    let motion;
+    if (bloomOps.length && o.bloomMode !== "exact") {
+      log("checking bloom frames for motion");
+      motion = await measureBlooms(work, stream, fps, bloomOps);
+    }
+    const plan2 = buildSequence(types, { melt: cuts.filter((c) => c.melted).map((c) => c.frame), bloom: bloomOps, motion });
     warnings.push(...plan2.warnings);
-    const moshed = join(work, "moshed.m4v");
+    let nextI;
+    let cursor = total;
+    for (const cut of [...cuts].reverse()) {
+      if (!cut.melted)
+        continue;
+      while (cursor > cut.frame + 1) {
+        cursor--;
+        if (types[plan2.sequence[cursor]] === "I")
+          nextI = cursor;
+      }
+      cut.resetFrame = nextI;
+    }
+    const moshed = join3(work, "moshed.m4v");
     await writeFile(moshed, serializeM4V(stream, plan2.sequence));
     log(`moshed: ${plan2.melted.length} melt(s), ${plan2.blooms.length} bloom(s), ${total} frames`);
     const samplesAt = (f) => Math.round(f * AUDIO_RATE * fps.den / fps.num);
@@ -584,24 +882,27 @@ async function render(o) {
         pcm = Buffer.concat(parts);
       }
       if (pcm) {
-        audioPath = join(work, "audio.pcm");
+        audioPath = join3(work, "audio.pcm");
         await writeFile(audioPath, pcm);
       }
     }
     const audioIn = audioPath ? ["-f", "s16le", "-ar", String(AUDIO_RATE), "-ac", "2", "-i", audioPath] : [];
     const audioMap = audioPath ? ["-map", "1:a:0"] : [];
-    const videoIn = ["-f", "m4v", "-framerate", rateStr(fps), "-i", moshed];
+    const bitstream = ["-f", "m4v", "-framerate", rateStr(fps), "-i", moshed];
+    if (o.controls)
+      log("applying MPEG-4 vector and residual controls");
+    const videoIn = o.controls ? await controlledInput(o.controls, stream, plan2.sequence, cuts, W, H, fps, work, moshed) : bitstream;
     const healStyle = o.healStyle ?? "blocks";
     const windows = cuts.filter((c) => c.melted && c.healFrame !== undefined).map((c) => ({ start: frameToTime(c.frame, fps), end: frameToTime(c.healFrame, fps) }));
     let clean;
     if (healStyle !== "cut" && windows.length) {
-      clean = join(work, "clean.m4v");
+      clean = join3(work, "clean.m4v");
       await writeFile(clean, serializeM4V(stream, stream.frames.map((_, i) => i)));
     }
     const tsExpr = `N*${fps.den}/(${fps.num}*TB)`;
     const decodeTs = ["-vf", `setpts=${tsExpr}`, "-fps_mode", "passthrough"];
     const copyTs = ["-c:v", "copy", "-bsf:v", `setts=ts=${tsExpr}`, "-time_base:v", `${fps.den}/${fps.num}`];
-    await mkdir(dirname(resolve(o.output)), { recursive: true });
+    await mkdir(dirname2(resolve2(o.output)), { recursive: true });
     const ext = extname(o.output).toLowerCase();
     if (ext === ".avi") {
       await ffmpeg([...videoIn, ...audioIn, "-map", "0:v:0", ...audioMap, ...copyTs, "-c:a", "pcm_s16le", o.output]);
@@ -643,7 +944,7 @@ async function render(o) {
       }
     }
     if (o.raw)
-      await ffmpeg([...videoIn, ...audioIn, "-map", "0:v:0", ...audioMap, ...copyTs, "-c:a", "pcm_s16le", o.raw]);
+      await ffmpeg([...bitstream, ...audioIn, "-map", "0:v:0", ...audioMap, ...copyTs, "-c:a", "pcm_s16le", o.raw]);
     const got = await countFrames(o.output);
     if (got !== undefined && got !== total)
       warnings.push(`output has ${got} frames, expected ${total}`);
@@ -727,7 +1028,7 @@ async function sheet(video, out, o = {}) {
     "1",
     out
   ];
-  await mkdir(dirname(resolve(out)), { recursive: true });
+  await mkdir(dirname2(resolve2(out)), { recursive: true });
   let labels = o.labels !== false;
   if (labels) {
     const r = await ffmpeg(base(true), { allowFail: true });
@@ -736,7 +1037,7 @@ async function sheet(video, out, o = {}) {
   }
   if (!labels)
     await ffmpeg(base(false));
-  await stat(out);
+  await stat2(out);
   return { out, times, labels };
 }
 
@@ -763,6 +1064,15 @@ RENDER OPTIONS
                          fade: crossfade back   cut: hard snap (pure codec, same as the .avi output)
   --bloom <at:frames>    repeat one frame's motion for N frames, so pixels smear and swell. Repeatable.
                          at = seconds (12.5), or a cut: c2 (just after cut 2), c2+0.5 (0.5 s after cut 2)
+  --bloom-mode <mode>    auto (default): borrow nearby motion within the shot or skip a still bloom
+                         exact: repeat the chosen P-frame even if still (legacy behavior)
+  --motion <value>       vector multiplier (1), --motion-x / --motion-y multiply individual axes
+  --direction <mode>     forward or reverse
+  --persistence <0-100>  suppress inter-block corrections (0 = unchanged)
+  --decay <seconds>      linearly release persistence after each melt
+  --mask <name|image>    persistence weight: full, radial, edges, left, right, top, bottom, noise or image
+  --controls <json>      file with defaults and numbered cuts; see SKILL.md. Motion, axes and
+                         persistence accept curves like 0:1,0.5:3,2:1 (seconds after each cut).
   -q, --quality <1-31>   MPEG-4 quantiser (default 3). Higher = blockier, crunchier mosh.
   --fps <rate>           working frame rate (default: first clip's, e.g. 24, 30000/1001)
   --width / --height     working size (default: first clip's). Give one to keep aspect.
@@ -825,6 +1135,15 @@ async function main() {
         heal: { type: "string" },
         "heal-style": { type: "string" },
         bloom: { type: "string", multiple: true },
+        "bloom-mode": { type: "string" },
+        motion: { type: "string" },
+        "motion-x": { type: "string" },
+        "motion-y": { type: "string" },
+        direction: { type: "string" },
+        persistence: { type: "string" },
+        decay: { type: "string" },
+        mask: { type: "string" },
+        controls: { type: "string" },
         quality: { type: "string", short: "q" },
         fps: { type: "string" },
         width: { type: "string" },
@@ -856,6 +1175,17 @@ async function main() {
       opts.healStyle = v["heal-style"];
     }
     opts.blooms = (v.bloom ?? []).map(parseBloom);
+    const mode = v["bloom-mode"] ?? "auto";
+    opts.bloomMode = mode === "auto" || mode === "exact" ? mode : fail("--bloom-mode must be auto or exact");
+    opts.controls = await loadControls(v.controls, Object.fromEntries(Object.entries({
+      motion: v.motion,
+      x: v["motion-x"],
+      y: v["motion-y"],
+      direction: v.direction,
+      persistence: v.persistence,
+      decay: v.decay,
+      mask: v.mask
+    }).filter(([, value]) => value !== undefined)));
     opts.quality = num(v.quality, "--quality");
     if (v.fps)
       opts.fps = parseRate(v.fps) ?? fail(`bad --fps "${v.fps}"`);
@@ -888,13 +1218,15 @@ async function main() {
     if (!r.cuts.length)
       console.log("  no cuts");
     for (const c of r.cuts)
-      console.log(`  cut ${c.n}  ${fmt(c.time)}  f${c.frame}  ${c.kind.padEnd(8)}  ${c.melted ? "MELT" : "clean"}${c.healFrame !== undefined ? `  heals at ${fmt(frameToTime(c.healFrame, parseRate(r.fps)))}` : ""}`);
-    for (const b of r.blooms)
-      console.log(`  bloom ${fmt(b.time)}  f${b.from}–f${b.to}  (${b.seconds.toFixed(2)} s)`);
+      console.log(`  cut ${c.n}  ${fmt(c.time)}  f${c.frame}  ${c.kind.padEnd(8)}  ${c.melted ? "MELT" : "clean"}${c.healFrame !== undefined ? `  planned heal at ${fmt(frameToTime(c.healFrame, parseRate(r.fps)))}` : ""}${!c.melted ? "" : c.resetFrame === undefined ? "  no later codec reset" : `  codec reset f${c.resetFrame} (+${frameToTime(c.resetFrame - c.frame, parseRate(r.fps)).toFixed(3)}s)`}`);
+    for (const b of r.blooms) {
+      const note = b.source === b.from - 1 ? "" : ` (instead of f${b.from - 1})`;
+      console.log(`  bloom ${fmt(b.time)}  f${b.from}–f${b.to}  (${b.seconds.toFixed(2)} s)  source f${b.source}${note}`);
+    }
     for (const w of r.warnings)
       console.log(`  ! ${w}`);
     if (opts.heal === undefined && r.cuts.filter((c) => c.melted).length > 1)
-      console.log("  tip: without --heal each melt lasts until the next clean keyframe. Try --heal 2");
+      console.log("  tip: for continuous melts, leave --heal off and avoid extra clean cuts. Motion can replace pixels before a codec reset.");
     if (r.workDir)
       console.log(`  work files: ${r.workDir}`);
     return;
