@@ -1,0 +1,8 @@
+node_modules/
+*.mov
+*.mp4
+*.avi
+*.m4v
+*.png
+!skill/**/*.png
+.DS_Store
