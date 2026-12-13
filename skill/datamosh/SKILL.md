@@ -15,6 +15,20 @@ description: Real datamoshing of video files by breaking the actual compression 
 
 Frame count never changes, so audio stays in sync.
 
+## Setup (if you are reading this from a link)
+
+This file is one part of a skill folder. The CLI it uses, `scripts/mosh.mjs`, lives next to it. If you don't have that folder locally, set it up first:
+
+1. **Install the skill (recommended).** This needs git and asks before writing to `~/.claude`:
+   ```bash
+   git clone --depth 1 https://github.com/awesamarth/mosh.git /tmp/mosh-src
+   mkdir -p ~/.claude/skills && cp -R /tmp/mosh-src/skill/datamosh ~/.claude/skills/datamosh
+   ```
+   Then `<skill-dir>` below is `~/.claude/skills/datamosh`. Other agents can use any directory; the folder is self-contained.
+2. **Or skip installing and use npm.** Wherever this file says `node <skill-dir>/scripts/mosh.mjs`, run `npx -y @awesamarth/mosh` instead (or `npm i -g @awesamarth/mosh`, then `mosh`). Melts, blooms, heals, music, sheets and exports all work this way. For the advanced decoder controls (motion, persistence, masks), use option 1 so the native build has a stable folder.
+
+Either way, ffmpeg and Node 18+ are required (see below).
+
 ## Requirements
 
 - `ffmpeg` and `ffprobe` on PATH (any normal build; `libx264` is used for .mp4 when present).
